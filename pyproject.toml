@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mazgu-tts"
+version = "0.1.0"
+description = "A lightweight TTS framework for Bantu languages"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "torchaudio",
+    "numpy",
+    "soundfile",
+    "tqdm",
+    "tensorboard",
+]
+
+[tool.setuptools.packages.find]
+include = ["mazgu_tts*"]
