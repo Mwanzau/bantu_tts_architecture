@@ -148,6 +148,8 @@ class BantuTTSDataset(Dataset[dict[str, Any]]):
                     "vocabulary": self.tokenizer.vocabulary,
                     "clusters": list(self.tokenizer.clusters),
                 },
+                "lang_to_id": self.lang_to_id,
+                "speaker_to_id": self.speaker_to_id,
             },
             sort_keys=True,
             ensure_ascii=False,

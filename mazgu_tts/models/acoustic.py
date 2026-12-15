@@ -119,7 +119,7 @@ class AlignmentLearner(nn.Module):
         log_soft = F.log_softmax(scores, dim=1)
 
         hard_alignment, hard_durations = self._mas(
-            log_soft.detach().cpu().numpy(),
+            log_soft.float().detach().cpu().numpy(),
             text_mask.cpu().numpy(),
             mel_mask.cpu().numpy(),
         )

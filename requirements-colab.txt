@@ -1,0 +1,5 @@
+# Colab already provides CUDA-compatible torch and torchaudio.
+numpy
+soundfile
+tqdm
+tensorboard

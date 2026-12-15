@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import random
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -31,8 +33,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--grad_accum_steps", type=int, default=1)
+    parser.add_argument("--save_every_steps", type=int, default=100)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--feature_cache_dir", type=Path)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip_vocoder_validation", action="store_true")
     parser.add_argument("--validation_every", type=int, default=5)
     parser.add_argument(
         "--validation_text",
@@ -52,6 +57,33 @@ def select_device(name: str) -> torch.device:
 
 def load_checkpoint(path: Path, device: torch.device) -> dict[str, Any]:
     return torch.load(path, map_location=device, weights_only=False)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def get_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if torch.cuda.is_available() and state.get("cuda"):
+        torch.cuda.set_rng_state_all(state["cuda"])
 
 
 def build_tokenizer(checkpoint: dict[str, Any] | None) -> BantuTokenizer:
@@ -147,6 +179,10 @@ def save_checkpoint(
     step: int,
     best_val_loss: float,
     scaler: Any,
+    epoch_rng_state: torch.Tensor,
+    next_epoch_rng_state: torch.Tensor,
+    batch_index: int,
+    epoch_complete: bool,
 ) -> None:
     torch.save(
         {
@@ -156,6 +192,11 @@ def save_checkpoint(
             "step": step,
             "best_val_loss": best_val_loss,
             "scaler_state_dict": scaler.state_dict(),
+            "rng_state": get_rng_state(),
+            "epoch_rng_state": epoch_rng_state,
+            "next_epoch_rng_state": next_epoch_rng_state,
+            "batch_index": batch_index,
+            "epoch_complete": epoch_complete,
             "model_config": asdict(model_config),
             "tokenizer": {
                 "vocabulary": tokenizer.vocabulary,
@@ -171,12 +212,12 @@ def save_checkpoint(
 def synthesize_validation(
     model: FastSpeech2AcousticModel,
     tokenizer: BantuTokenizer,
-    vocoder: HiFiGANVocoder,
     text: str,
     lang_id: int,
     speaker_id: int,
     output_path: Path,
     device: torch.device,
+    vocoder_checkpoint: Path | None,
 ) -> None:
     model.eval()
     tokens = torch.tensor([tokenizer.encode(text)], dtype=torch.long, device=device)
@@ -190,6 +231,10 @@ def synthesize_validation(
             lang_id=lang,
             speaker_id=speaker,
         )
+    vocoder = HiFiGANVocoder(
+        device=device,
+        checkpoint_path=vocoder_checkpoint,
+    )
     vocoder.save_wav(output_path, output["mel"].transpose(1, 2))
     model.train()
 
@@ -198,6 +243,9 @@ def main() -> None:
     args = parse_args()
     if args.grad_accum_steps < 1:
         raise ValueError("--grad_accum_steps must be at least 1")
+    if args.save_every_steps < 0:
+        raise ValueError("--save_every_steps cannot be negative")
+    set_seed(args.seed)
     device = select_device(args.device)
     amp_enabled = args.amp and device.type == "cuda"
     if args.amp and not amp_enabled:
@@ -220,12 +268,16 @@ def main() -> None:
         speaker_to_id=train_dataset.speaker_to_id,
         feature_cache_dir=args.feature_cache_dir,
     )
+    train_generator = torch.Generator().manual_seed(args.seed)
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
         collate_fn=collate_fn,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+        generator=train_generator,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -233,6 +285,8 @@ def main() -> None:
         shuffle=False,
         num_workers=args.num_workers,
         collate_fn=collate_fn,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
     )
 
     model_config = build_model_config(tokenizer, train_dataset, args, checkpoint)
@@ -243,6 +297,7 @@ def main() -> None:
     start_epoch = 0
     step = 0
     best_val_loss = float("inf")
+    start_batch = 0
     if checkpoint is not None:
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -252,17 +307,30 @@ def main() -> None:
         scaler_state = checkpoint.get("scaler_state_dict")
         if scaler_state is not None:
             scaler.load_state_dict(scaler_state)
+        rng_state = checkpoint.get("rng_state")
+        if rng_state is not None:
+            restore_rng_state(rng_state)
+        if checkpoint.get("epoch_complete", True):
+            start_epoch = checkpoint["epoch"] + 1
+            next_epoch_state = checkpoint.get("next_epoch_rng_state")
+            if next_epoch_state is not None:
+                train_generator.set_state(next_epoch_state.cpu())
+        else:
+            start_epoch = checkpoint["epoch"]
+            start_batch = checkpoint.get("batch_index", -1) + 1
+            epoch_state = checkpoint.get("epoch_rng_state")
+            if epoch_state is not None:
+                train_generator.set_state(epoch_state.cpu())
 
-    vocoder = HiFiGANVocoder(
-        device=device,
-        checkpoint_path=args.vocoder_checkpoint,
-    )
     for epoch in range(start_epoch, args.epochs):
+        epoch_rng_state = train_generator.get_state()
         model.train()
         progress = tqdm(train_loader, desc=f"epoch {epoch + 1}")
         optimizer.zero_grad(set_to_none=True)
         num_batches = len(train_loader)
         for batch_index, batch in enumerate(progress):
+            if epoch == start_epoch and batch_index < start_batch:
+                continue
             batch = to_device(batch, device)
             with torch.autocast(
                 device_type=device.type,
@@ -284,7 +352,14 @@ def main() -> None:
                     text_mask=batch["text_mask"],
                     pitch_target=batch["pitch"],
                 )
-            scaler.scale(loss / args.grad_accum_steps).backward()
+            group_start = (
+                batch_index // args.grad_accum_steps
+            ) * args.grad_accum_steps
+            accumulation_group_size = min(
+                args.grad_accum_steps,
+                num_batches - group_start,
+            )
+            scaler.scale(loss / accumulation_group_size).backward()
             should_step = (
                 (batch_index + 1) % args.grad_accum_steps == 0
                 or batch_index + 1 == num_batches
@@ -299,8 +374,29 @@ def main() -> None:
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 step += 1
+                if (
+                    args.save_every_steps > 0
+                    and step % args.save_every_steps == 0
+                ):
+                    save_checkpoint(
+                        args.save_dir / "latest.pt",
+                        model,
+                        optimizer,
+                        tokenizer,
+                        model_config,
+                        train_dataset,
+                        epoch,
+                        step,
+                        best_val_loss,
+                        scaler,
+                        epoch_rng_state,
+                        train_generator.get_state(),
+                        batch_index,
+                        False,
+                    )
             progress.set_postfix(loss=float(loss))
 
+        next_epoch_rng_state = train_generator.get_state()
         val_loss = validate(
             model,
             val_loader,
@@ -322,6 +418,10 @@ def main() -> None:
                 step,
                 best_val_loss,
                 scaler,
+                epoch_rng_state,
+                next_epoch_rng_state,
+                num_batches - 1,
+                True,
             )
         save_checkpoint(
             args.save_dir / "latest.pt",
@@ -334,17 +434,24 @@ def main() -> None:
             step,
             best_val_loss,
             scaler,
+            epoch_rng_state,
+            next_epoch_rng_state,
+            num_batches - 1,
+            True,
         )
-        if (epoch + 1) % args.validation_every == 0:
+        if (
+            not args.skip_vocoder_validation
+            and (epoch + 1) % args.validation_every == 0
+        ):
             synthesize_validation(
                 model,
                 tokenizer,
-                vocoder,
                 args.validation_text,
                 train_dataset.lang_to_id.get("tum", 0),
                 train_dataset.speaker_to_id.get("tumbuka", 0),
                 args.save_dir / f"sample_epoch_{epoch + 1}.wav",
                 device,
+                args.vocoder_checkpoint,
             )
 
 
