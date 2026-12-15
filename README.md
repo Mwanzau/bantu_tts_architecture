@@ -141,6 +141,24 @@ Useful options:
 - `--skip_vocoder_validation`: avoid loading the vocoder during training
 - `--resume checkpoints/tumbuka/latest.pt`: resume from a checkpoint
 - `--validation_every`: synthesize a sample every N epochs
+- `--num_workers`: parallel feature loading when cache misses occur
+
+The dataset automatically skips rows whose trimmed mel length is shorter than
+their token count. A warning reports these rows because MAS requires at least
+one mel frame for every text token.
+
+## Troubleshooting slow or unstable training
+
+- Use `--feature_cache_dir` after the first epoch to avoid repeatedly decoding
+  FLAC/audio and extracting mel/pitch features.
+- Keep `--batch_size` small enough for GPU memory and use
+  `--grad_accum_steps` to reach a larger effective batch size.
+- Use `--amp` on CUDA and `--save_every_steps` for interrupted Colab sessions.
+- If a row is skipped with a text/mel-length warning, it is not suitable for
+  the current MAS implementation. The row is excluded instead of producing
+  NaN alignment loss.
+- If a loss is non-finite, training now stops with the epoch and batch number
+  instead of continuing with NaN parameters.
 
 ## Colab or Kaggle
 

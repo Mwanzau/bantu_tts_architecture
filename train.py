@@ -352,6 +352,11 @@ def main() -> None:
                     text_mask=batch["text_mask"],
                     pitch_target=batch["pitch"],
                 )
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite loss at epoch {epoch + 1}, "
+                    f"batch {batch_index + 1}"
+                )
             group_start = (
                 batch_index // args.grad_accum_steps
             ) * args.grad_accum_steps
@@ -394,7 +399,7 @@ def main() -> None:
                         batch_index,
                         False,
                     )
-            progress.set_postfix(loss=float(loss))
+            progress.set_postfix(loss=float(loss.detach()))
 
         next_epoch_rng_state = train_generator.get_state()
         val_loss = validate(

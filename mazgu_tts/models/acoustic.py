@@ -131,7 +131,11 @@ class AlignmentLearner(nn.Module):
             device=encoded.device,
             dtype=encoded.dtype,
         )
-        kl = -(hard_alignment * log_soft).sum() / mel_mask.sum()
+        masked_log_soft = log_soft.masked_fill(
+            ~text_mask.unsqueeze(-1),
+            0.0,
+        )
+        kl = -(hard_alignment * masked_log_soft).sum() / mel_mask.sum()
         forward_sum = self._forward_sum(log_soft, text_mask, mel_mask)
         return {
             "soft_alignment": soft_alignment,
@@ -211,33 +215,54 @@ class AlignmentLearner(nn.Module):
         text_mask: torch.Tensor,
         mel_mask: torch.Tensor,
     ) -> torch.Tensor:
+        log_probs = log_probs.float()
         batch, max_text, max_mel = log_probs.shape
-        total = log_probs.new_zeros(())
-        for batch_index in range(batch):
-            text_length = int(text_mask[batch_index].sum())
-            mel_length = int(mel_mask[batch_index].sum())
-            alpha = log_probs.new_full((text_length, mel_length), -torch.inf)
-            alpha[0, 0] = log_probs[batch_index, 0, 0]
-            for mel_index in range(mel_length):
-                for text_index in range(text_length):
-                    if mel_index == 0 and text_index == 0:
-                        continue
-                    if text_index > mel_index:
-                        continue
-                    if mel_index - text_index > mel_length - text_length:
-                        continue
-                    candidates = []
-                    if mel_index > 0:
-                        candidates.append(alpha[text_index, mel_index - 1])
-                    if text_index > 0 and mel_index > 0:
-                        candidates.append(alpha[text_index - 1, mel_index - 1])
-                    if candidates:
-                        alpha[text_index, mel_index] = (
-                            log_probs[batch_index, text_index, mel_index]
-                            + torch.logsumexp(torch.stack(candidates), dim=0)
-                        )
-            total = total - alpha[text_length - 1, mel_length - 1]
-        return total / batch
+        text_lengths = text_mask.sum(dim=1)
+        mel_lengths = mel_mask.sum(dim=1)
+        text_positions = torch.arange(max_text, device=log_probs.device)
+        alpha = log_probs.new_full(
+            (batch, max_text, max_mel),
+            -torch.inf,
+        )
+
+        for mel_index in range(max_mel):
+            if mel_index == 0:
+                candidate = log_probs[:, :, 0]
+            else:
+                stay = alpha[:, :, mel_index - 1]
+                advance = torch.cat(
+                    [
+                        log_probs.new_full((batch, 1), -torch.inf),
+                        alpha[:, :-1, mel_index - 1],
+                    ],
+                    dim=1,
+                )
+                candidate = log_probs[:, :, mel_index] + torch.logsumexp(
+                    torch.stack((stay, advance), dim=0),
+                    dim=0,
+                )
+
+            valid = (
+                (text_positions.unsqueeze(0) <= mel_index)
+                & (text_positions.unsqueeze(0) < text_lengths.unsqueeze(1))
+                & (
+                    mel_index - text_positions.unsqueeze(0)
+                    <= (mel_lengths - text_lengths).unsqueeze(1)
+                )
+            )
+            alpha[:, :, mel_index] = torch.where(
+                valid,
+                candidate,
+                alpha.new_full((), -torch.inf),
+            )
+
+        batch_indices = torch.arange(batch, device=log_probs.device)
+        final = alpha[
+            batch_indices,
+            text_lengths - 1,
+            mel_lengths - 1,
+        ]
+        return -final.mean()
 
 
 def expand_tokens(

@@ -32,6 +32,7 @@ class BantuTTSDataset(Dataset[dict[str, Any]]):
         lang_to_id: dict[str, int] | None = None,
         speaker_to_id: dict[str, int] | None = None,
         feature_cache_dir: str | Path | None = None,
+        filter_invalid_alignment: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
         self.audio_config = audio_config or AudioConfig()
@@ -44,6 +45,9 @@ class BantuTTSDataset(Dataset[dict[str, Any]]):
         self.rows = self._read_manifest(Path(manifest_path))
         self.lang_to_id = lang_to_id or self._build_id_map("lang_id")
         self.speaker_to_id = speaker_to_id or self._build_id_map("speaker_id")
+        self._precomputed_items: list[dict[str, Any]] | None = None
+        if filter_invalid_alignment:
+            self._filter_invalid_alignment()
 
     def _read_manifest(self, path: Path) -> list[dict[str, str]]:
         with path.open("r", encoding="utf-8", newline="") as file:
@@ -65,7 +69,11 @@ class BantuTTSDataset(Dataset[dict[str, Any]]):
         return len(self.rows)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        row = self.rows[index]
+        if self._precomputed_items is not None:
+            return self._precomputed_items[index]
+        return self._load_item(self.rows[index])
+
+    def _load_item(self, row: dict[str, str]) -> dict[str, Any]:
         cache_path = self._cache_path(row)
         if cache_path is not None and cache_path.exists():
             try:
@@ -120,6 +128,36 @@ class BantuTTSDataset(Dataset[dict[str, Any]]):
             )
             temporary_path.replace(cache_path)
         return item
+
+    def _filter_invalid_alignment(self) -> None:
+        valid_rows: list[dict[str, str]] = []
+        valid_items: list[dict[str, Any]] = []
+        skipped: list[tuple[str, int, int]] = []
+        for row in self.rows:
+            item = self._load_item(row)
+            text_length = item["tokens"].numel()
+            mel_length = item["mel"].shape[-1]
+            if text_length <= mel_length:
+                valid_rows.append(row)
+                if self.feature_cache_dir is None:
+                    valid_items.append(item)
+            else:
+                skipped.append((row["audio_path"], text_length, mel_length))
+
+        if skipped:
+            details = ", ".join(
+                f"{path} ({text_length}>{mel_length})"
+                for path, text_length, mel_length in skipped
+            )
+            print(
+                f"WARNING: skipped {len(skipped)} alignment-invalid rows: {details}",
+                file=sys.stderr,
+            )
+        if not valid_rows:
+            raise ValueError("No rows have enough mel frames for text tokens")
+        self.rows = valid_rows
+        if self.feature_cache_dir is None:
+            self._precomputed_items = valid_items
 
     def _cache_path(self, row: dict[str, str]) -> Path | None:
         if self.feature_cache_dir is None:
